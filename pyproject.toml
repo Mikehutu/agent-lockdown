@@ -25,6 +25,7 @@ dependencies = []
 [project.scripts]
 agent-lockdown = "agent_lockdown.cli:main"
 asa = "agent_lockdown.cli:main"
+asa-env-hook = "agent_lockdown._env_hook:cli_main"
 agent-security-audit = "agent_lockdown.cli:main"
 
 [project.urls]

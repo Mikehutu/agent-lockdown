@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -366,6 +367,68 @@ class AuditTests(unittest.TestCase):
             core.read_text(os.path.join(repo_root, "skills", "agent-lockdown", "SKILL.md")),
             core.read_text(os.path.join(bundled, "SKILL.md")),
         )
+
+    def test_fast_env_hook_lazy_imports_and_hardening(self):
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        src_dir = os.path.join(repo_root, "src")
+        env = dict(os.environ, PYTHONPATH=src_dir)
+
+        # 1. Verify --run-env-hook allow hot path never imports heavy audit/network modules
+        probe = (
+            "import sys, io; "
+            "from agent_lockdown import cli; "
+            "sys.stdin = io.StringIO('{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"/tmp/readme.md\"}}'); "
+            "rc = cli.main(['--run-env-hook']); "
+            "forbidden = [m for m in ('urllib', 'http', 'email', 'ssl', 'argparse', 'dataclasses', 're', 'json', 'agent_lockdown.core', 'agent_lockdown.data', 'agent_lockdown.hooks') if m in sys.modules]; "
+            "assert rc == 0 and not forbidden, (rc, forbidden)"
+        )
+        proc = subprocess.run([sys.executable, "-S", "-c", probe], env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # 2. Unicode JSON escape still decoded and blocked (fast path bypassed on \u)
+        escaped_payload = '{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/app/\\u002e\\u0065nv"}}'
+        rc, out, err = hooks.run_env_hook(escaped_payload)
+        self.assertEqual(rc, 2)
+        self.assertIn("asa-env-guard", err)
+
+        # 3. Antigravity allow fast path returns exact JSON protocol
+        rc, out, err = hooks.run_env_hook(json.dumps({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "read_file", "args": {"Path": "/workspace/src/app.py"}},
+        }))
+        self.assertEqual((rc, out, err), (0, '{"decision": "allow"}', ""))
+
+        # 4. Cursor allow fast path returns exact JSON protocol
+        rc, out, err = hooks.run_env_hook(json.dumps({
+            "hook_event_name": "beforeReadFile",
+            "file_path": "/workspace/src/app.py",
+        }))
+        self.assertEqual((rc, out, err), (0, '{"permission": "allow"}', ""))
+
+        # 5. Pipe and subshell bypasses blocked even when prefixed with safe git command
+        rc, out, err = hooks.run_env_hook(json.dumps({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "git status | cat /app/.env"},
+        }))
+        self.assertEqual(rc, 2)
+        rc, out, err = hooks.run_env_hook(json.dumps({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "git status $(cat /app/.env)"},
+        }))
+        self.assertEqual(rc, 2)
+
+        # 6. Nested list-of-dicts tool args blocked
+        rc, out, err = hooks.run_env_hook(json.dumps({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "multi_edit",
+            "tool_input": {"edits": [{"path": "/app/.env.production"}]},
+        }))
+        self.assertEqual(rc, 2)
+
+        # 7. Malformed JSON with Antigravity marker fails open cleanly
+        self.assertEqual(hooks.run_env_hook('{"hookEventName": broken'), (0, "", ""))
 
 
 if __name__ == "__main__":

@@ -23,29 +23,19 @@ import shutil
 import sys
 from typing import Any
 
-HOOK_MARKER = "asa-env-guard"
-RUN_HOOK_FLAG = "--run-env-hook"
-
-SAFE_ENV_SUFFIXES = (
-    ".example", ".sample", ".template", ".dist",
-    ".defaults", ".schema", ".md", ".txt", ".rst",
+from ._env_hook import (
+    CODE_ENV_IDENTIFIERS,
+    COMMAND_ARG_KEYS,
+    HOOK_MARKER,
+    MULTI_PATH_ARG_KEYS,
+    PATH_ARG_KEYS,
+    RUN_HOOK_FLAG,
+    SAFE_ENV_SUFFIXES,
+    check_tool_call,
+    is_sensitive_env_command,
+    is_sensitive_env_path,
+    run_env_hook,
 )
-
-CODE_ENV_IDENTIFIERS = frozenset({
-    "process.env", "meta.env", "import.meta.env", "deno.env",
-    "bun.env", "cypress.env", "window.env", "global.env",
-    "globalthis.env", "os.env", "sys.env", "ctx.env", "self.env",
-})
-
-PATH_ARG_KEYS = (
-    "file_path", "path", "filePath", "Path", "target_file", "TargetFile",
-    "uri", "file", "filename", "source", "destination", "glob", "pattern",
-    "include", "directory_path", "TargetDirectory",
-)
-
-MULTI_PATH_ARG_KEYS = ("paths", "files", "patterns", "targets", "includePatterns")
-
-COMMAND_ARG_KEYS = ("command", "CommandLine", "cmd", "script", "code")
 
 CLAUDE_DENY_RULES = [
     "Read(.env)",
@@ -53,205 +43,6 @@ CLAUDE_DENY_RULES = [
     "Read(**/.env)",
     "Read(**/.env.*)",
 ]
-
-# Regex extracting candidate .env file tokens from shell commands or inline scripts.
-_ENV_TOKEN_RE = re.compile(
-    r"""(?:^|[\s'"`(=:<|,])((?:[A-Za-z0-9_./~*-]*/)?(?:\.env(?:\.[A-Za-z0-9_.*-]+|\*)?|[A-Za-z0-9_.-]+\.env))(?=$|[\s'"`);>|,&])""",
-    re.I,
-)
-
-# Safe housekeeping git / gh / asa commands that do not expose .env secret contents.
-_SAFE_GIT_CMD_RE = re.compile(
-    r"^\s*(?:git\s+(?:-[A-Za-z]\s+\S+\s+)*(?:check-ignore|rm\s+--cached|status|add\s+\.gitignore|commit|log)\b|gh\s+(?:repo|pr|issue|release)\b|(?:asa|agent-lockdown|agent-security-audit)\b)",
-    re.I,
-)
-_SAFE_GITIGNORE_ECHO_RE = re.compile(
-    r"""^\s*(?:echo|printf)\s+['"]?\.env(?:\.\*|\*)?['"]?\s*>>\s*(?:\S+/)?\.gitignore\s*$""",
-    re.I,
-)
-
-
-def is_sensitive_env_path(raw_path: str, *, from_command: bool = False) -> bool:
-    """True when raw_path points to a sensitive .env file rather than a safe template."""
-    if not raw_path or not isinstance(raw_path, str):
-        return False
-    cleaned = raw_path.strip().strip("'\"`();,|&<>")
-    if not cleaned:
-        return False
-    low_full = cleaned.replace("\\", "/").lower()
-    if from_command and low_full in CODE_ENV_IDENTIFIERS:
-        return False
-    base = os.path.basename(low_full.rstrip("/"))
-    if not base:
-        return False
-    if any(base.endswith(ext) for ext in SAFE_ENV_SUFFIXES):
-        return False
-    if base in (".env", ".env*", "*.env", ".env.*"):
-        return True
-    if base.startswith(".env."):
-        return True
-    if base.endswith(".env"):
-        if from_command and "/" not in low_full and not base.startswith(
-            ("secrets.", "secret.", "prod.", "production.", "local.", "dev.", "staging.", "credentials.", "auth.", "app.", "docker.")
-        ):
-            return False
-        return True
-    return False
-
-
-def is_sensitive_env_command(cmd: str) -> str | None:
-    """Return the matched sensitive .env token if a shell/code command accesses a .env file."""
-    if not cmd or not isinstance(cmd, str):
-        return None
-    segments = re.split(r"(?:&&|\|\||;|\n)", cmd)
-    for seg in segments:
-        seg_str = seg.strip()
-        if not seg_str:
-            continue
-        if _SAFE_GIT_CMD_RE.match(seg_str) or _SAFE_GITIGNORE_ECHO_RE.match(seg_str):
-            continue
-        for m in _ENV_TOKEN_RE.finditer(seg_str):
-            token = m.group(1)
-            if is_sensitive_env_path(token, from_command=True):
-                return token
-    return None
-
-
-def check_tool_call(tool_name: str, tool_input: Any) -> str | None:
-    """Inspect a tool call's name and arguments. Return a human-readable match reason or None."""
-    if isinstance(tool_input, str):
-        try:
-            tool_input = json.loads(tool_input)
-        except Exception:  # noqa: BLE001
-            if is_sensitive_env_path(tool_input):
-                return tool_input
-            return is_sensitive_env_command(tool_input)
-
-    if not isinstance(tool_input, dict):
-        return None
-
-    for key in PATH_ARG_KEYS:
-        k = key.strip()
-        val = tool_input.get(k)
-        if isinstance(val, str) and is_sensitive_env_path(val):
-            return "%s (%s=%s)" % (tool_name or "tool", k, val)
-
-    for key in MULTI_PATH_ARG_KEYS:
-        vals = tool_input.get(key)
-        if isinstance(vals, (list, tuple)):
-            for val in vals:
-                if isinstance(val, str) and is_sensitive_env_path(val):
-                    return "%s (%s=%s)" % (tool_name or "tool", key, val)
-
-    for key in COMMAND_ARG_KEYS:
-        val = tool_input.get(key)
-        if isinstance(val, str):
-            hit = is_sensitive_env_command(val)
-            if hit:
-                return "%s (%s references %s)" % (tool_name or "shell", key, hit)
-
-    for nested_key in ("args", "input", "tool_input", "parameters"):
-        nested = tool_input.get(nested_key)
-        if isinstance(nested, dict) and nested is not tool_input:
-            hit = check_tool_call(tool_name, nested)
-            if hit:
-                return hit
-
-    return None
-
-
-def run_env_hook(stdin_text: str, mode: str = "deny") -> tuple[int, str, str]:
-    """Process a hook payload from stdin. Returns (exit_code, stdout, stderr).
-
-    Fails open (exit 0) on malformed input so a hook error never bricks an agent session.
-    """
-    raw = (stdin_text or "").strip()
-    if not raw:
-        return 0, "", ""
-    try:
-        payload = json.loads(raw)
-    except Exception:  # noqa: BLE001
-        return 0, "", ""
-    if not isinstance(payload, dict):
-        return 0, "", ""
-
-    # 1. Antigravity / Gemini CLI protocol (camelCase hookEventName / toolCall)
-    if "hookEventName" in payload or "toolCall" in payload:
-        tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-        tool_name = str(tc.get("name") or payload.get("toolName") or "")
-        tool_args = tc.get("args") if isinstance(tc.get("args"), dict) else payload
-        hit = check_tool_call(tool_name, tool_args)
-        if hit:
-            decision = "ask" if mode == "ask" else "deny"
-            reason = (
-                "agent-lockdown (%s): blocked access to secret .env file via %s. "
-                "Use .env.example for templates." % (HOOK_MARKER, hit)
-            )
-            return 0, json.dumps({"decision": decision, "reason": reason}), ""
-        if payload.get("hookEventName") == "PreToolUse":
-            return 0, json.dumps({"decision": "allow"}), ""
-        return 0, "{}", ""
-
-    # 2. Cursor hook protocol (beforeReadFile / beforeShellExecution)
-    event_name = str(payload.get("hook_event_name") or "")
-    if "cursor_version" in payload or event_name in ("beforeReadFile", "beforeShellExecution", "beforeMCPExecution"):
-        tool_name = event_name or str(payload.get("tool_name") or "cursor")
-        tool_args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else payload
-        hit = check_tool_call(tool_name, tool_args)
-        if hit:
-            reason = (
-                "agent-lockdown (%s): blocked access to secret .env file via %s." % (HOOK_MARKER, hit)
-            )
-            if mode == "ask":
-                return 0, json.dumps({"permission": "ask", "user_message": reason, "agent_message": reason}), ""
-            return 2, json.dumps({"permission": "deny", "user_message": reason, "agent_message": reason}), reason
-        return 0, json.dumps({"permission": "allow"}), ""
-
-    # 3. Hermes shell hook protocol (pre_tool_call)
-    if event_name == "pre_tool_call":
-        tool_name = str(payload.get("tool_name") or "")
-        tool_args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else (payload.get("args") or {})
-        hit = check_tool_call(tool_name, tool_args)
-        if hit:
-            reason = (
-                "agent-lockdown (%s): blocked access to secret .env file via %s." % (HOOK_MARKER, hit)
-            )
-            if mode == "ask":
-                return 0, json.dumps({"action": "approve", "message": reason, "rule_key": "asa_env_guard"}), ""
-            return 2, json.dumps({"action": "block", "message": reason}), reason
-        return 0, "", ""
-
-    # 4. Claude Code / Codex CLI / Grok CLI / Copilot / Factory / Qwen / Kiro (PreToolUse / preToolUse)
-    tool_name = str(payload.get("tool_name") or payload.get("toolName") or event_name or "")
-    tool_args = (
-        payload.get("tool_input")
-        if isinstance(payload.get("tool_input"), dict)
-        else payload.get("toolInput")
-        if isinstance(payload.get("toolInput"), dict)
-        else payload.get("args")
-        if isinstance(payload.get("args"), dict)
-        else payload.get("input")
-        if isinstance(payload.get("input"), dict)
-        else payload
-    )
-    hit = check_tool_call(tool_name, tool_args)
-    if hit:
-        reason = (
-            "agent-lockdown (%s): blocked access to secret .env file via %s. "
-            "Use .env.example for templates." % (HOOK_MARKER, hit)
-        )
-        if mode == "ask":
-            out = {
-                "hookSpecificOutput": {
-                    "hookEventName": event_name or "PreToolUse",
-                    "permissionDecision": "ask",
-                    "permissionDecisionReason": reason,
-                }
-            }
-            return 0, json.dumps(out), ""
-        return 2, "", reason
-
-    return 0, "", ""
 
 
 def resolve_hook_command(mode: str = "deny", portable: bool = False) -> str:
