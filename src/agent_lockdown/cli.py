@@ -2,18 +2,9 @@
 
 from __future__ import annotations
 
-import argparse
-import json
-import os
-import platform
-import socket
 import sys
-import time
-from dataclasses import dataclass, field
 
-from . import core, data, hooks as hook_mod
-
-__version__ = "0.6.0"
+from . import __version__
 
 COLORS = {
     "vuln": "\033[0;31m",
@@ -25,17 +16,50 @@ RESET = "\033[0m"
 SYMBOLS = {"vuln": "✗", "warn": "!", "info": "ℹ", "ok": "✓"}
 
 
-@dataclass
 class Context:
-    root: str
-    home: str
-    layer: str = ""
-    layers: tuple = field(default_factory=tuple)
-    quick: bool = False
-    offline: bool = False
+    __slots__ = ("root", "home", "layer", "layers", "quick", "offline")
+
+    def __init__(
+        self,
+        root: str,
+        home: str,
+        layer: str = "",
+        layers: tuple = (),
+        quick: bool = False,
+        offline: bool = False,
+    ) -> None:
+        self.root = root
+        self.home = home
+        self.layer = layer
+        self.layers = tuple(layers) if not isinstance(layers, tuple) else layers
+        self.quick = quick
+        self.offline = offline
+
+    def __repr__(self) -> str:
+        return (
+            f"Context(root={self.root!r}, home={self.home!r}, layer={self.layer!r}, "
+            f"layers={self.layers!r}, quick={self.quick!r}, offline={self.offline!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Context):
+            return NotImplemented
+        return (
+            self.root == other.root
+            and self.home == other.home
+            and self.layer == other.layer
+            and self.layers == other.layers
+            and self.quick == other.quick
+            and self.offline == other.offline
+        )
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser():
+    import argparse
+    import os
+
+    from . import core, hooks as hook_mod
+
     p = argparse.ArgumentParser(
         prog="agent-lockdown",
         description="Read-only security audit and 1-click global .env secret lock for a host and its AI coding agents.",
@@ -94,7 +118,7 @@ def _redact(text: str, home: str, enabled: bool) -> str:
     return text.replace(home, "~")
 
 
-def render_text(rep: core.Report, args, color: bool, home: str = "") -> str:
+def render_text(rep, args, color: bool, home: str = "") -> str:
     redact = getattr(args, "redact_paths", False)
     out = []
     layers = []
@@ -142,7 +166,13 @@ def render_text(rep: core.Report, args, color: bool, home: str = "") -> str:
     return "\n".join(out)
 
 
-def render_json(rep: core.Report, args, home: str = "") -> str:
+def render_json(rep, args, home: str = "") -> str:
+    import json
+    import os
+    import platform
+    import socket
+    import time
+
     redact = getattr(args, "redact_paths", False)
     findings = []
     for f in rep.findings:
@@ -176,8 +206,10 @@ def render_json(rep: core.Report, args, home: str = "") -> str:
     return json.dumps(payload, indent=2)
 
 
-def render_sarif(rep: core.Report, args, home: str = "") -> str:
+def render_sarif(rep, args, home: str = "") -> str:
     """Emit SARIF 2.1.0 JSON for GitHub Code Scanning / CI integration."""
+    import json
+
     redact = getattr(args, "redact_paths", False)
     level_map = {"vuln": "error", "warn": "warning", "info": "note"}
     rules_seen = {}
@@ -230,6 +262,8 @@ def render_sarif(rep: core.Report, args, home: str = "") -> str:
 
 
 def _resolve_target_agents(args, home: str):
+    from . import hooks as hook_mod
+
     if args.hook_agent and args.hook_agent != "all":
         req = [a.strip().lower() for a in args.hook_agent.split(",") if a.strip()]
         bad = [a for a in req if a not in hook_mod.SUPPORTED_HOOK_AGENTS]
@@ -242,7 +276,27 @@ def _resolve_target_agents(args, home: str):
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    argv_list = sys.argv[1:] if argv is None else list(argv)
+
+    # Fast path for PreToolUse hook invocations: skip argparse, core, data, hooks, urllib, etc.
+    if "--run-env-hook" in argv_list:
+        from ._env_hook import parse_fast_hook_mode, run_env_hook
+
+        fast_mode = parse_fast_hook_mode(argv_list)
+        if fast_mode is not None:
+            stdin_text = sys.stdin.read() if not sys.stdin.isatty() else ""
+            rc, out, err = run_env_hook(stdin_text, mode=fast_mode)
+            if out:
+                sys.stdout.write(out + "\n")
+            if err:
+                sys.stderr.write(err + "\n")
+            return rc
+
+    import os
+
+    from . import core, data, hooks as hook_mod
+
+    args = build_parser().parse_args(argv_list)
 
     if args.list_layers:
         for name, desc in data.LAYER_DESCRIPTIONS:
